@@ -286,7 +286,14 @@ function buildPruningTables(T) {
     const e = (s / 24) | 0, sp = s % 24;
     return T.epMove[e * 10 + m] * 24 + T.spMove[sp * 10 + m];
   });
-  return { prunTS, prunFS, prunCP, prunEP };
+  // Twist-flip combined phase-1 table: state = twist*2048+flip (4,478,976
+  // states, diameter 9). It tightens the phase-1 heuristic beyond the two
+  // slice tables, so enumerating phase-1 solutions costs fewer nodes.
+  const prunTF = bfsTable(2187 * 2048, 18, (s, m) => {
+    const t = (s / 2048) | 0, f = s % 2048;
+    return T.twistMove[t * 18 + m] * 2048 + T.flipMove[f * 18 + m];
+  });
+  return { prunTS, prunFS, prunCP, prunEP, prunTF };
 }
 
 // ---------- search ----------
@@ -310,7 +317,7 @@ function searchPhase1(T, P, t0, f0, s0, bound, onSolution) {
     }
     if (depth === bound) return;
     const rem = bound - depth;
-    const h = Math.max(P.prunTS.depth[s * 2187 + t], P.prunFS.depth[s * 2048 + f]);
+    const h = Math.max(P.prunTS.depth[s * 2187 + t], P.prunFS.depth[s * 2048 + f], P.prunTF.depth[t * 2048 + f]);
     if (h > rem) return;
     budget.nodes++;
     if (!nodesLeft()) { stop = true; return; }
@@ -363,12 +370,14 @@ function searchPhase2(T, P, c0, e0, sp0, maxDepth) {
   return null;
 }
 
-// Solve one cube (one view). Returns the move list, or null when the budget
-// ran out before any solution was found.
-function solveCube(T, P, cube, opts) {
+// Solve one cube (one view). bestLenInit is the best total already known for
+// this cube from another view (Infinity when none): it tightens the phase-2
+// bound from the start. Returns the move list, or null when the view's node
+// allowance ran out before any solution was found.
+function solveCube(T, P, cube, opts, bestLenInit) {
   const t0 = twistOf(cube.co), f0 = flipOf(cube.eo), s0 = sliceOf(cube.ep);
-  let bestLen = Infinity, bestMoves = null;
-  const h0 = Math.max(P.prunTS.depth[s0 * 2187 + t0], P.prunFS.depth[s0 * 2048 + f0]);
+  let bestLen = bestLenInit !== undefined ? bestLenInit : Infinity, bestMoves = null;
+  const h0 = Math.max(P.prunTS.depth[s0 * 2187 + t0], P.prunFS.depth[s0 * 2048 + f0], P.prunTF.depth[t0 * 2048 + f0]);
   const startNodes = budget.nodes;
   for (let bound = h0; bound <= 13; bound++) {
     if (bound >= bestLen) break;
@@ -398,23 +407,6 @@ function solveCube(T, P, cube, opts) {
     }
     if (out) break; // budget ran out inside phase-1 enumeration
     if (!nodesLeft()) break;
-  }
-  if (!bestMoves) {
-    // Rescue with a bounded extra allowance: first phase-1 solution, then
-    // phase 2 to depth 18. A phase-1 solution always exists within depth 12.
-    const savedLimit = budget.limit;
-    budget.limit = budget.nodes + 1000000;
-    const sols = [];
-    searchPhase1(T, P, t0, f0, s0, 12, (path) => { sols.push(path); return true; });
-    if (sols.length > 0) {
-      const p1 = sols[0];
-      const cp = cube.cp.slice(), co = cube.co.slice(), ep = cube.ep.slice(), eo = cube.eo.slice();
-      for (const m of p1) applyMoveTo(cp, co, ep, eo, m);
-      const c = permToIndex(cp), e = permToIndex(ep.slice(0, 8)), sp = permToIndex(ep.slice(8, 12).map((v) => v - 8));
-      const p2 = searchPhase2(T, P, c, e, sp, 18);
-      bestMoves = p1.concat(p2 || []);
-    }
-    budget.limit = savedLimit;
   }
   return bestMoves;
 }
@@ -492,10 +484,15 @@ function invertMoves(moves) {
 }
 
 // ---------- main ----------
-const OPTS = { perCubeNodes: 4000000, p1PerDepth: 500 };
-const CHEAP_OPTS = { perCubeNodes: 400000, p1PerDepth: 48 };
-const TOTAL_NODE_LIMIT = 36000000;
-const RESERVE_PER_CUBE = 500000;
+// Twelve deep searches per cube: six structurally distinct symmetries —
+// one rotation and one reflection for each of the three choices of vertical
+// axis (the axis fixes the G1 subgroup; rotations about it only relabel
+// moves) — each solved forward and inverse, sharing the best total found
+// so far so later views only search for strictly shorter solutions. The
+// node budget is split evenly over the cubes still left, so no cube can
+// starve the ones after it, and unused budget rolls over.
+const TOTAL_NODE_LIMIT = 24000000;
+const PER_VIEW_NODES = 2000000;
 
 function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -503,11 +500,14 @@ function main() {
   const T = buildMoveTables();
   const P = buildPruningTables(T);
   const SYMS = allSymmetries();
-  const ident = SYMS.find((s) => s.faceMap.every((v, i) => v === i));
-  const axisRL = SYMS.find((s) => s.det === 1 && s.faceMap[0] === 1);
-  const axisFB = SYMS.find((s) => s.det === 1 && s.faceMap[0] === 2);
-  const reflRL = SYMS.find((s) => s.det === -1 && s.faceMap[0] === 1);
-  const VIEWS = [ident, axisRL, axisFB, reflRL];
+  // One rotation (det 1) and one reflection (det -1) per vertical axis.
+  const VIEWS = [];
+  for (const axis of [0, 1, 2]) {
+    for (const det of [1, -1]) {
+      const sym = SYMS.find((s) => s.faceMap[0] === axis && s.det === det);
+      if (sym) VIEWS.push(sym);
+    }
+  }
   budget.limit = TOTAL_NODE_LIMIT;
   const ids = readdirSync(I).sort();
   const lengths = [];
@@ -516,27 +516,41 @@ function main() {
     const s = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
     const cube = fromFacelets(s);
     let moves = null;
+    let bestLen = Infinity;
     if (cube) {
-      const remaining = ids.length - ci;
-      const cheap = budget.nodes + RESERVE_PER_CUBE * remaining > TOTAL_NODE_LIMIT;
-      const views = cheap ? [ident] : VIEWS;
-      const opts = cheap ? CHEAP_OPTS : OPTS;
-      for (const sym of views) {
+      const cubesLeft = ids.length - ci;
+      const cubeEnd = budget.nodes + (TOTAL_NODE_LIMIT - budget.nodes) / cubesLeft;
+      for (const sym of VIEWS) {
+        if (budget.nodes >= cubeEnd) break;
         const s2 = transformString(s, sym);
         const cube2 = fromFacelets(s2);
         if (!cube2) continue;
-        let mv = solveCube(T, P, cube2, opts);
-        if (mv) mv = mapMovesBack(mv, sym);
-        if (!cheap) {
-          const inv = invertCube(cube2);
-          const mv2 = solveCube(T, P, inv, opts);
-          if (mv2) {
-            const back2 = mapMovesBack(invertMoves(mv2), sym);
-            if (!mv || back2.length < mv.length) mv = back2;
+        for (const inv of [false, true]) {
+          if (budget.nodes >= cubeEnd) break;
+          const c2 = inv ? invertCube(cube2) : cube2;
+          let mv = solveCube(T, P, c2, { perCubeNodes: PER_VIEW_NODES, p1PerDepth: 500 }, bestLen);
+          if (mv) {
+            mv = mapMovesBack(inv ? invertMoves(mv) : mv, sym);
+            if (mv.length < bestLen) { bestLen = mv.length; moves = mv; }
           }
+          if (!nodesLeft()) break;
         }
-        if (mv && (!moves || mv.length < moves.length)) moves = mv;
         if (!nodesLeft()) break;
+      }
+      // Fallback (only when no view found anything): first phase-1 solution
+      // of the identity view, phase 2 to depth 18, within the global budget.
+      if (!moves) {
+        const sols = [];
+        searchPhase1(T, P, twistOf(cube.co), flipOf(cube.eo), sliceOf(cube.ep), 12,
+          (path) => { sols.push(path); return true; });
+        if (sols.length > 0) {
+          const p1 = sols[0];
+          const cp = cube.cp.slice(), co = cube.co.slice(), ep = cube.ep.slice(), eo = cube.eo.slice();
+          for (const m of p1) applyMoveTo(cp, co, ep, eo, m);
+          const c = permToIndex(cp), e = permToIndex(ep.slice(0, 8)), sp = permToIndex(ep.slice(8, 12).map((v) => v - 8));
+          const p2 = searchPhase2(T, P, c, e, sp, 18);
+          if (p2) { moves = p1.concat(p2); bestLen = moves.length; }
+        }
       }
     }
     lengths.push(moves ? moves.length : 0);
